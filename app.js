@@ -314,29 +314,48 @@ function cerrarTrabajadores() {
   trabajadores = [];
 }
 
-function iniciarTrabajador(datos) {
+// Devuelve el worker listo, o null si en ese modo la voz sale muda.
+function iniciarTrabajador(datos, modo, probar) {
   return new Promise((resolve, reject) => {
     const w = new Worker("worker.js");
     trabajadores.push(w);
     w.onerror = (e) => reject(new Error(e.message || "Error al iniciar el motor de voz"));
     w.onmessage = ({ data }) => {
       if (data.tipo === "listo") resolve(w);
+      else if (data.tipo === "mudo") { w.terminate(); resolve(null); }
       else if (data.tipo === "error") reject(new Error(data.mensaje));
     };
-    w.postMessage({ tipo: "init", modelo: datos.modelo.slice(0), config: datos.config, hablante: datos.hablante });
+    w.postMessage({ tipo: "init", modelo: datos.modelo.slice(0), config: datos.config, hablante: datos.hablante, modo, probar });
   });
 }
+
+const MODOS = [0, 1, 2]; // ver worker.js
 
 // El conjunto de motores se crea una vez y se reutiliza para todos los capítulos.
 async function crearPool(idVoz) {
   estado("Preparando la voz…");
   const datos = await cargarDatosVoz(idVoz);
   const n = tamPool();
-  estado(n > 1 ? `Iniciando ${n} motores de voz en paralelo…` : "Iniciando el motor de voz…");
   cerrarTrabajadores();
   const hecho = new Promise((_, reject) => (abortar = () => reject(new Error("cancelado"))));
-  const pool = await Promise.race([Promise.all(Array.from({ length: n }, () => iniciarTrabajador(datos))), hecho]);
-  return { pool, sr: datos.config.audio.sample_rate };
+  hecho.catch(() => {});
+
+  // El primer motor se prueba: si la voz sale muda, se pasa a un modo más compatible.
+  let preferido = 0;
+  try { preferido = Number(localStorage.getItem("modoMotor")) || 0; } catch { /* modo privado */ }
+  let primero = null, modo, fallo = null;
+  for (const m of [preferido, ...MODOS.filter((x) => x !== preferido)]) {
+    estado("Comprobando que la voz suene…");
+    try { primero = await Promise.race([iniciarTrabajador(datos, m, true), hecho]); }
+    catch (e) { if (e.message === "cancelado") throw e; fallo = e; cerrarTrabajadores(); continue; }
+    if (primero) { modo = m; break; }
+  }
+  if (!primero) throw fallo || new Error("silencio");
+  try { localStorage.setItem("modoMotor", modo); } catch { /* modo privado */ }
+
+  if (n > 1) estado(`Iniciando ${n} motores de voz en paralelo…`);
+  const resto = await Promise.race([Promise.all(Array.from({ length: n - 1 }, () => iniciarTrabajador(datos, modo, false))), hecho]);
+  return { pool: [primero, ...resto], sr: datos.config.audio.sample_rate };
 }
 
 // Narra un texto y entrega el audio en orden a `onPcm` según va llegando.
@@ -346,14 +365,17 @@ async function narrar({ pool, sr }, texto, { estilo: nombreEstilo, velocidad }, 
   const tareas = [];
   for (let i = 0; i < piezas.length; i += TAM_TAREA) tareas.push(piezas.slice(i, i + TAM_TAREA));
   const resultados = new Array(tareas.length);
-  let siguiente = 0, aEntregar = 0, muestras = 0;
+  let siguiente = 0, aEntregar = 0, muestras = 0, pico = 0;
 
   const entregar = () => {
     while (resultados[aEntregar]) {
       const pcms = resultados[aEntregar];
       resultados[aEntregar] = null;
       tareas[aEntregar].forEach((pieza, j) => {
-        if (pcms[j].length) { onPcm(pcms[j]); muestras += pcms[j].length; }
+        if (pcms[j].length) {
+          for (const x of pcms[j]) if (Math.abs(x) > pico) pico = Math.abs(x);
+          onPcm(pcms[j]); muestras += pcms[j].length;
+        }
         const sil = new Float32Array(Math.round((pausaTras(pieza, estilo) / 1000) * sr));
         onPcm(sil); muestras += sil.length;
       });
@@ -385,6 +407,10 @@ async function narrar({ pool, sr }, texto, { estilo: nombreEstilo, velocidad }, 
       darTarea(w);
     }
   });
+  if (tareas.length && pico < 0.03) {
+    try { localStorage.removeItem("modoMotor"); } catch { /* modo privado */ }
+    throw new Error("silencio");
+  }
   return muestras / sr;
 }
 
@@ -496,7 +522,7 @@ $("generar").addEventListener("click", async () => {
     // Lo que ya está en la biblioteca no se vuelve a procesar (también sirve para continuar un libro a medias).
     const guardados = await biblioteca.listar().catch(() => []);
     const porClave = new Map(guardados.map((a) => [a.clave, a]));
-    const claves = await Promise.all(caps.map((c) => biblioteca.huella([c.texto.trim(), ...firma])));
+    const claves = await Promise.all(caps.map((c) => biblioteca.huella([c.texto.trim(), ...firma, "voz-verificada"])));
     const meta = (i) => ({ clave: claves[i], libroId, libro, orden: i, titulo: caps[i].titulo, desde: caps[i].desde, hasta: caps[i].hasta });
     const pendientes = [];
     for (let i = 0; i < caps.length; i++) {
@@ -565,6 +591,11 @@ function manejarError(e) {
     return;
   }
   console.error(e);
+  if (e?.message === "silencio") {
+    estado("La voz salió en silencio en este dispositivo, así que no se guardó ese audio. " +
+      "Actualiza el sistema y reintenta, o conviértelo en una computadora y pasa el MP3 a tu celular.", true);
+    return;
+  }
   estado("Algo salió mal: " + (e?.message || e), true);
 }
 

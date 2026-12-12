@@ -26,10 +26,25 @@ async function tx(modo, fn) {
   });
 }
 
-export const guardar = (audio) => tx("readwrite", (s) => s.put(audio));
-export const obtener = (clave) => tx("readonly", (s) => s.get(clave));
+// Algunos Safari no dejan guardar un Blob en IndexedDB: en ese caso se guardan sus bytes.
+export async function guardar(audio) {
+  try {
+    await tx("readwrite", (s) => s.put(audio));
+  } catch {
+    const { blob, ...resto } = audio;
+    const datos = await blob.arrayBuffer();
+    await tx("readwrite", (s) => s.put({ ...resto, datos }));
+  }
+}
+const revivir = (a) => {
+  if (!a || a.blob) return a;
+  const { datos, ...resto } = a;
+  return { ...resto, blob: new Blob([datos], { type: "audio/mpeg" }) };
+};
+export const obtener = async (clave) => revivir(await tx("readonly", (s) => s.get(clave)));
 export const borrar = (clave) => tx("readwrite", (s) => s.delete(clave));
-export const listar = async () => ((await tx("readonly", (s) => s.getAll())) || []).sort((a, b) => b.fecha - a.fecha);
+export const listar = async () =>
+  ((await tx("readonly", (s) => s.getAll())) || []).map(revivir).sort((a, b) => b.fecha - a.fecha);
 
 // Huella del trabajo: mismo texto + misma voz/estilo/velocidad/formato = mismo audio.
 export async function huella(partes) {

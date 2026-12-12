@@ -62,6 +62,8 @@ Esta es la parte pesada: la síntesis de voz es más del 90 % del tiempo total.
 
 El estilo *Cuentacuentos* lee más lento (×1.12) y más expresivo, y añade pausas largas tras cada frase (420 ms), cada pregunta o exclamación (520 ms) y cada párrafo (1 s). El estilo *Lectura normal* usa los valores por defecto del modelo.
 
+**Comprobación de voz.** Antes de convertir, un worker narra una frase de prueba y mide su volumen. Si sale muda (se detectó en iPhone), se prueba sin SIMD y luego sin optimizaciones; son modos más lentos pero más compatibles. Además, un capítulo cuyo audio salga sin voz no se guarda.
+
 ### 4. Codificar el audio
 Cada frase que llega se codifica enseguida a MP3 con [lamejs](https://github.com/zhuker/lamejs). No se espera al final para codificar todo de una vez. Además, el volumen se ajusta según la primera frase con voz.
 
