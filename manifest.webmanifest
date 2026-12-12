@@ -1,0 +1,12 @@
+{
+  "name": "Morado Sounds",
+  "short_name": "Morado Sounds",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#120a1f",
+  "theme_color": "#120a1f",
+  "icons": [
+    { "src": "icono-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icono-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

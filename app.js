@@ -1,36 +1,101 @@
-// Cuentacuentos · PDF a audio, 100% en el navegador.
-// pdf.js extrae el texto; Piper (VITS en ONNX + fonemizador espeak en WASM) narra; lamejs codifica MP3.
+// Morado Sounds · PDF a audio, 100% en el navegador.
+// pdf.js extrae el texto · se divide en capítulos · Piper (VITS + espeak-ng en WASM) narra en varios workers ·
+// lamejs codifica MP3 mientras llegan las frases · cada capítulo se guarda en IndexedDB apenas termina.
 
 import * as pdfjs from "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
-import { createPiperPhonemize } from "https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/dist/piper-DeOu3H9E.js";
+import * as biblioteca from "./biblioteca.js";
+import * as player from "./player.js";
+import { esTitulo, esSubtitulo, indiceDelPdf, marcarConIndice, dividir, sinMarcas, paginasDe } from "./capitulos.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
 
 const HF = "https://huggingface.co/diffusionstudio/piper-voices/resolve/main";
-const PHONEMIZE = "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize";
 const VOCES = {
-  "es_ES-davefx-medium": "es/es_ES/davefx/medium/es_ES-davefx-medium.onnx",
-  "es_MX-claude-high": "es/es_MX/claude/high/es_MX-claude-high.onnx",
-  "es_MX-ald-medium": "es/es_MX/ald/medium/es_MX-ald-medium.onnx",
-  "es_ES-sharvard-medium": "es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx",
-  "en_US-ryan-high": "en/en_US/ryan/high/en_US-ryan-high.onnx",
-  "en_GB-alba-medium": "en/en_GB/alba/medium/en_GB-alba-medium.onnx",
+  "es_MX-claude-high": { ruta: "es/es_MX/claude/high/es_MX-claude-high.onnx", nombre: "Narradora · México" },
+  "es_ES-sharvard-mujer": { ruta: "es/es_ES/sharvard/medium/es_ES-sharvard-medium.onnx", nombre: "Narradora · España", hablante: 1 },
+  "es_ES-davefx-medium": { ruta: "es/es_ES/davefx/medium/es_ES-davefx-medium.onnx", nombre: "Narrador · España" },
+  "es_MX-ald-medium": { ruta: "es/es_MX/ald/medium/es_MX-ald-medium.onnx", nombre: "Narrador · México" },
+  "en_US-hfc_female-medium": { ruta: "en/en_US/hfc_female/medium/en_US-hfc_female-medium.onnx", nombre: "English · Narrator" },
+  "en_GB-alba-medium": { ruta: "en/en_GB/alba/medium/en_GB-alba-medium.onnx", nombre: "English · Narrator UK" },
 };
 
-// Estilos de narración: ritmo (length), expresividad (noise) y pausas en ms.
+// Estilos: ritmo (length), expresividad (noise, noiseW) y pausas en ms tras cada frase/párrafo.
 const ESTILOS = {
-  cuento: { length: 1.15, noise: 1.2, noiseW: 1.15, pausa: { ".": 450, "?": 550, "!": 550, "…": 750, ",": 0, parrafo: 1100 } },
-  normal: { length: 1.0, noise: 1.0, noiseW: 1.0, pausa: { ".": 220, "?": 250, "!": 250, "…": 350, ",": 0, parrafo: 550 } },
+  cuento: { length: 1.12, noise: 1.15, noiseW: 1.1, pausa: { ".": 420, "?": 520, "!": 520, "…": 700, parrafo: 1000 } },
+  normal: { length: 1.0, noise: 1.0, noiseW: 1.0, pausa: { ".": 220, "?": 250, "!": 250, "…": 350, parrafo: 550 } },
 };
+
+const TAM_TAREA = 12; // frases por lote que se reparten entre workers
 
 const $ = (id) => document.getElementById(id);
-let nombrePdf = "audio";
+const esMovil = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+  (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
 let cancelado = false;
+let trabajadores = [];
+let abortar = null; // rechaza la narración en curso al cancelar
 
-ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
-ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+// ---------- Pestañas ----------
 
-// ---------- 1. PDF → texto ----------
+function mostrar(vista) {
+  const esBib = vista === "biblioteca";
+  $("vistaConvertir").hidden = esBib;
+  $("vistaBiblioteca").hidden = !esBib;
+  $("tabConvertir").setAttribute("aria-selected", String(!esBib));
+  $("tabBiblioteca").setAttribute("aria-selected", String(esBib));
+  if (esBib) pintarBiblioteca();
+  window.scrollTo({ top: 0 });
+}
+$("tabConvertir").addEventListener("click", () => mostrar("convertir"));
+$("tabBiblioteca").addEventListener("click", () => mostrar("biblioteca"));
+
+// ---------- Voces: tarjetas con muestra grabada ----------
+
+const audioDeVoz = new Audio();
+let botonSonando = null;
+const pararMuestraDeVoz = () => {
+  audioDeVoz.pause();
+  if (botonSonando) botonSonando.textContent = "▶";
+  botonSonando = null;
+};
+audioDeVoz.addEventListener("ended", pararMuestraDeVoz);
+
+for (const opcion of $("voz").options) {
+  const fila = document.createElement("div");
+  fila.className = "voz";
+  const elegir = document.createElement("button");
+  elegir.type = "button";
+  elegir.className = "elegir";
+  elegir.setAttribute("role", "radio");
+  elegir.dataset.voz = opcion.value;
+  elegir.textContent = opcion.textContent;
+  const oir = document.createElement("button");
+  oir.type = "button";
+  oir.className = "oir";
+  oir.textContent = "▶";
+  oir.setAttribute("aria-label", `Escuchar a ${opcion.textContent}`);
+  elegir.addEventListener("click", () => { $("voz").value = opcion.value; marcarVoz(); });
+  oir.addEventListener("click", () => {
+    const eraEsta = botonSonando === oir;
+    pararMuestraDeVoz();
+    if (eraEsta) return;
+    botonSonando = oir;
+    oir.textContent = "⏸";
+    audioDeVoz.src = `muestras/${opcion.value}.mp3`;
+    audioDeVoz.play().catch(pararMuestraDeVoz);
+  });
+  fila.append(elegir, oir);
+  $("voces").append(fila);
+}
+function marcarVoz() {
+  for (const b of $("voces").querySelectorAll(".elegir")) {
+    const si = b.dataset.voz === $("voz").value;
+    b.setAttribute("aria-checked", String(si));
+    b.parentElement.classList.toggle("elegida", si);
+  }
+}
+marcarVoz();
+
+// ---------- 1. PDF → texto con capítulos ----------
 
 const zona = $("zona");
 $("archivo").addEventListener("change", (e) => e.target.files[0] && cargarPdf(e.target.files[0]));
@@ -43,26 +108,31 @@ async function cargarPdf(archivo) {
   const info = $("infoPdf");
   info.className = "nota";
   info.textContent = "Leyendo el PDF…";
-  nombrePdf = archivo.name.replace(/\.pdf$/i, "") || "audio";
   try {
     const doc = await pdfjs.getDocument({ data: await archivo.arrayBuffer() }).promise;
-    const paginas = [];
+    const contenidos = [];
     for (let i = 1; i <= doc.numPages; i++) {
-      const contenido = await (await doc.getPage(i)).getTextContent();
-      paginas.push(lineasAParrafos(contenido.items));
+      contenidos.push(await (await doc.getPage(i)).getTextContent());
       info.textContent = `Leyendo página ${i} de ${doc.numPages}…`;
     }
-    const texto = paginas.filter(Boolean).join("\n\n").trim();
-    if (!texto) {
+    const cuerpo = letraDelCuerpo(contenidos);
+    const repetidas = lineasRepetidas(contenidos);
+    const paginas = contenidos.map((c) => lineasAParrafos(c.items, cuerpo, repetidas));
+    const indice = await indiceDelPdf(doc);
+    const marcadas = paginas.map((t, i) => (t ? `[pág. ${i + 1}]\n\n${t}` : ""));
+    const texto = (indice.length ? marcarConIndice(marcadas, indice) : marcadas.filter(Boolean).join("\n\n")).trim();
+    if (!paginas.some(Boolean)) {
       info.className = "nota error";
       info.textContent = "Este PDF no tiene texto seleccionable (probablemente es escaneado). Prueba con otro.";
       return;
     }
     info.textContent = `“${archivo.name}” · ${doc.numPages} página${doc.numPages > 1 ? "s" : ""}`;
     $("texto").value = texto;
+    $("libro").value = await tituloDelLibro(doc, archivo);
     actualizarConteo();
     $("paso2").hidden = $("paso3").hidden = false;
     $("paso4").hidden = true;
+    $("paso2").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (err) {
     console.error(err);
     info.className = "nota error";
@@ -72,18 +142,54 @@ async function cargarPdf(archivo) {
   }
 }
 
-// Une las líneas de una página en párrafos legibles.
-function lineasAParrafos(items) {
-  let bruto = "";
-  for (const it of items) bruto += it.str + (it.hasEOL ? "\n" : "");
-  const lineas = bruto.split("\n").map((l) => l.replace(/\s+/g, " ").trim());
-  const util = lineas.filter((l) => l && !/^\d{1,4}$/.test(l)); // quita números de página sueltos
-  const largoMax = Math.max(1, ...util.map((l) => l.length));
+// Tamaño de letra del cuerpo del libro: el que más caracteres ocupa.
+function letraDelCuerpo(contenidos) {
+  const peso = new Map();
+  for (const c of contenidos) for (const it of c.items) {
+    const h = Math.round(it.height * 2) / 2;
+    if (h) peso.set(h, (peso.get(h) || 0) + it.str.length);
+  }
+  return [...peso].sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
+}
+
+// Encabezados y pies que se repiten en muchas páginas (nombre del libro, autor): no son capítulos.
+function lineasRepetidas(contenidos) {
+  const veces = new Map();
+  for (const c of contenidos) {
+    const lineas = c.items.map((it) => it.str + (it.hasEOL ? "\n" : "")).join("")
+      .split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+    for (const l of new Set([...lineas.slice(0, 2), ...lineas.slice(-2)])) veces.set(l, (veces.get(l) || 0) + 1);
+  }
+  const minimo = Math.max(3, Math.ceil(contenidos.length * 0.25));
+  return new Set([...veces].filter(([l, n]) => n >= minimo && l.length <= 60 && !/[.,;:!?…"»”]$/.test(l) && !esSubtitulo(l)).map(([l]) => l));
+}
+
+// Une las líneas de una página en párrafos y marca los títulos (por su texto o por su letra grande).
+function lineasAParrafos(items, cuerpo, repetidas) {
+  const lineas = [];
+  let t = "", h = 0;
+  const cerrar = () => { lineas.push({ t: t.replace(/\s+/g, " ").trim(), h }); t = ""; h = 0; };
+  for (const it of items) {
+    t += it.str;
+    if (it.str.trim()) h = Math.max(h, it.height);
+    if (it.hasEOL) cerrar();
+  }
+  cerrar();
+
+  const util = lineas.filter((l) => l.t && !/^\d{1,4}$/.test(l.t));
+  const largoMax = Math.max(1, ...util.map((l) => l.t.length));
   let salida = "";
-  for (let i = 0; i < lineas.length; i++) {
-    const l = lineas[i];
-    if (!l) { salida = salida.trimEnd() + "\n\n"; continue; }
-    if (/^\d{1,4}$/.test(l)) continue;
+  let trasTitulo = false; // "Capítulo 1" + "El bosque" en líneas seguidas = un solo título
+  for (const { t: l, h: alto } of lineas) {
+    if (!l) { if (!trasTitulo) salida = salida.trimEnd() + "\n\n"; continue; }
+    if (/^\d{1,4}$/.test(l) || repetidas.has(l)) continue; // número de página o encabezado repetido
+    const grande = cuerpo && alto >= cuerpo * 1.2 && l.length <= 80 && /\p{L}{2}/u.test(l) && !/[.,;]$/.test(l);
+    if (grande || esTitulo(l)) {
+      salida = trasTitulo ? `${salida.trimEnd()} · ${l}\n\n` : `${salida.trimEnd()}\n\n## ${l}\n\n`;
+      trasTitulo = true;
+      continue;
+    }
+    trasTitulo = false;
     if (/[A-Za-zÁÉÍÓÚáéíóúñÑ]-$/.test(l)) { salida += l.slice(0, -1); continue; } // pala-\nbra
     const finFrase = /[.!?…:»"”)]$/.test(l);
     const corta = l.length < largoMax * 0.8;
@@ -92,14 +198,32 @@ function lineasAParrafos(items) {
   return salida.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// Título del libro: el de los metadatos del PDF si es razonable; si no, el nombre del archivo.
+async function tituloDelLibro(doc, archivo) {
+  const meta = await doc.getMetadata().catch(() => null);
+  const t = meta?.info?.Title?.trim();
+  if (t && t.length > 3 && !/^(untitled|sin t[ií]tulo|microsoft word|documento?\d*)|\.(docx?|pdf|indd)$/i.test(t)) return t;
+  return archivo.name.replace(/\.pdf$/i, "").replace(/[_]+/g, " ").trim() || "audio";
+}
+
 const textarea = $("texto");
 textarea.addEventListener("input", actualizarConteo);
 function actualizarConteo() {
-  const palabras = (textarea.value.match(/\S+/g) || []).length;
+  const palabras = (sinMarcas(textarea.value).match(/\S+/g) || []).length;
   const minutos = Math.max(1, Math.round(palabras / 140));
-  $("conteo").textContent = `${palabras.toLocaleString("es")} palabras · unos ${minutos} min de audio`;
+  const caps = dividir(textarea.value);
+  const n = caps.length;
+  $("indice").replaceChildren(...caps.map((c) => {
+    const li = document.createElement("li");
+    const t = document.createElement("span");
+    t.textContent = c.titulo;
+    const p = document.createElement("small");
+    p.textContent = paginasDe(c);
+    li.append(t, p);
+    return li;
+  }));
+  $("conteo").textContent = `${palabras.toLocaleString("es")} palabras · unos ${minutos} min de audio · ${n} ${n === 1 ? "capítulo" : "capítulos"}`;
 }
-
 $("vel").addEventListener("input", (e) => ($("velOut").textContent = Number(e.target.value).toFixed(2) + "×"));
 
 // ---------- 2. Texto → frases ----------
@@ -119,7 +243,7 @@ function trocear(texto) {
   return piezas;
 }
 
-// Frases muy largas hacen que la voz se degrade: se parten por comas o espacios.
+// Frases muy largas degradan la voz: se parten por comas o espacios.
 function partirLargas(f, max = 320) {
   if (f.length <= max) return [f];
   const partes = [];
@@ -135,7 +259,13 @@ function partirLargas(f, max = 320) {
   return partes;
 }
 
-// ---------- 3. Voz (Piper) ----------
+function pausaTras(pieza, estilo) {
+  if (pieza.fin === "parrafo") return estilo.pausa.parrafo;
+  const ultimo = pieza.texto.replace(/["»”')\]\s]+$/, "").slice(-1);
+  return estilo.pausa[ultimo] ?? estilo.pausa["."];
+}
+
+// ---------- 3. Voz: descarga y caché ----------
 
 async function descargar(url, onProgreso) {
   const cache = await caches.open("cuentacuentos-voces-v1").catch(() => null);
@@ -159,224 +289,358 @@ async function descargar(url, onProgreso) {
   return blob.arrayBuffer();
 }
 
-const sesiones = {};
-async function cargarVoz(id, onProgreso) {
-  if (sesiones[id]) return sesiones[id];
-  const ruta = `${HF}/${VOCES[id]}`;
+const datosVoz = {};
+async function cargarDatosVoz(id) {
+  if (datosVoz[id]) return datosVoz[id];
+  const ruta = `${HF}/${VOCES[id].ruta}`;
   const config = JSON.parse(new TextDecoder().decode(await descargar(ruta + ".json")));
-  const modelo = await descargar(ruta, onProgreso);
-  const sesion = await ort.InferenceSession.create(modelo, { executionProviders: ["wasm"] });
-  return (sesiones[id] = { sesion, config });
+  const modelo = await descargar(ruta, (r, t) =>
+    estado(`Descargando la voz… ${(r / 1e6).toFixed(0)}${t ? ` de ${(t / 1e6).toFixed(0)}` : ""} MB`));
+  return (datosVoz[id] = { config, modelo, hablante: VOCES[id].hablante || 0 });
 }
 
-// Convierte frases en IDs de fonemas con espeak-ng (WASM). Un módulo por lote.
-async function fonemizar(textos, vozEspeak) {
-  const resultados = [];
-  await new Promise((resolve, reject) => {
-    createPiperPhonemize({
-      print: (linea) => {
-        try { resultados.push(JSON.parse(linea).phoneme_ids); } catch { /* no es JSON */ }
-        if (resultados.length === textos.length) resolve();
-      },
-      printErr: (m) => console.warn("[espeak]", m),
-      locateFile: (f) => (f.endsWith(".wasm") ? `${PHONEMIZE}.wasm` : f.endsWith(".data") ? `${PHONEMIZE}.data` : f),
-    })
-      .then((mod) => {
-        const entrada = JSON.stringify(textos.map((t) => ({ text: t })));
-        mod.callMain(["-l", vozEspeak, "--input", entrada, "--espeak_data", "/espeak-ng-data"]);
-        if (resultados.length !== textos.length) {
-          setTimeout(() => resultados.length === textos.length ? resolve()
-            : reject(new Error(`Fonemizador devolvió ${resultados.length}/${textos.length}`)), 0);
-        }
-      })
-      .catch(reject);
+// ---------- 4. Narración en paralelo ----------
+
+// Cuántos workers usar: la mitad de los núcleos, con tope según dispositivo y memoria.
+function tamPool() {
+  const nucleos = navigator.hardwareConcurrency || 4;
+  let n = Math.min(Math.floor(nucleos / 2), esMovil ? 2 : 6);
+  if (navigator.deviceMemory && navigator.deviceMemory <= 4) n = Math.min(n, 2);
+  return Math.max(1, n);
+}
+
+function cerrarTrabajadores() {
+  trabajadores.forEach((w) => w.terminate());
+  trabajadores = [];
+}
+
+function iniciarTrabajador(datos) {
+  return new Promise((resolve, reject) => {
+    const w = new Worker("worker.js");
+    trabajadores.push(w);
+    w.onerror = (e) => reject(new Error(e.message || "Error al iniciar el motor de voz"));
+    w.onmessage = ({ data }) => {
+      if (data.tipo === "listo") resolve(w);
+      else if (data.tipo === "error") reject(new Error(data.mensaje));
+    };
+    w.postMessage({ tipo: "init", modelo: datos.modelo.slice(0), config: datos.config, hablante: datos.hablante });
   });
-  return resultados;
 }
 
-async function sintetizar(voz, ids, estilo, velocidad) {
-  const inf = voz.config.inference;
-  const feeds = {
-    input: new ort.Tensor("int64", BigInt64Array.from(ids.map(BigInt)), [1, ids.length]),
-    input_lengths: new ort.Tensor("int64", BigInt64Array.from([BigInt(ids.length)]), [1]),
-    scales: new ort.Tensor("float32", Float32Array.from([
-      inf.noise_scale * estilo.noise,
-      (inf.length_scale * estilo.length) / velocidad,
-      inf.noise_w * estilo.noiseW,
-    ]), [3]),
-  };
-  if (voz.config.num_speakers > 1) feeds.sid = new ort.Tensor("int64", BigInt64Array.from([0n]), [1]);
-  const { output } = await voz.sesion.run(feeds);
-  return output.data;
+// El conjunto de motores se crea una vez y se reutiliza para todos los capítulos.
+async function crearPool(idVoz) {
+  estado("Preparando la voz…");
+  const datos = await cargarDatosVoz(idVoz);
+  const n = tamPool();
+  estado(n > 1 ? `Iniciando ${n} motores de voz en paralelo…` : "Iniciando el motor de voz…");
+  cerrarTrabajadores();
+  const hecho = new Promise((_, reject) => (abortar = () => reject(new Error("cancelado"))));
+  const pool = await Promise.race([Promise.all(Array.from({ length: n }, () => iniciarTrabajador(datos))), hecho]);
+  return { pool, sr: datos.config.audio.sample_rate };
 }
 
-function pausaTras(pieza, estilo) {
-  if (pieza.fin === "parrafo") return estilo.pausa.parrafo;
-  const ultimo = pieza.texto.replace(/["»”')\]\s]+$/, "").slice(-1);
-  return estilo.pausa[ultimo] ?? estilo.pausa["."];
-}
-
-async function narrar(texto, { onEstado, onAvance }) {
-  const idVoz = $("voz").value;
-  const estilo = ESTILOS[$("estilo").value];
-  const velocidad = Number($("vel").value);
-
-  onEstado("Preparando la voz…");
-  const voz = await cargarVoz(idVoz, (r, t) =>
-    onEstado(`Descargando la voz… ${(r / 1e6).toFixed(0)}${t ? ` de ${(t / 1e6).toFixed(0)}` : ""} MB`));
-  const sr = voz.config.audio.sample_rate;
-
+// Narra un texto y entrega el audio en orden a `onPcm` según va llegando.
+async function narrar({ pool, sr }, texto, { estilo: nombreEstilo, velocidad }, onPcm, onFrases) {
+  const estilo = ESTILOS[nombreEstilo];
   const piezas = trocear(texto);
-  if (!piezas.length) throw new Error("No hay texto para narrar.");
-  const audio = [];
-  let muestras = 0;
-  const inicio = performance.now();
-  const LOTE = 40;
+  const tareas = [];
+  for (let i = 0; i < piezas.length; i += TAM_TAREA) tareas.push(piezas.slice(i, i + TAM_TAREA));
+  const resultados = new Array(tareas.length);
+  let siguiente = 0, aEntregar = 0, muestras = 0;
 
-  for (let i = 0; i < piezas.length; i += LOTE) {
-    const lote = piezas.slice(i, i + LOTE);
-    const ids = await fonemizar(lote.map((p) => p.texto), voz.config.espeak.voice);
-    for (let j = 0; j < lote.length; j++) {
-      if (cancelado) throw new Error("cancelado");
-      if (ids[j]?.length > 2) {
-        const pcm = await sintetizar(voz, ids[j], estilo, velocidad);
-        audio.push(pcm);
-        muestras += pcm.length;
-      }
-      const silencio = new Float32Array(Math.round((pausaTras(lote[j], estilo) / 1000) * sr));
-      audio.push(silencio);
-      muestras += silencio.length;
-
-      const hechas = i + j + 1;
-      const seg = (performance.now() - inicio) / 1000;
-      const restante = (seg / hechas) * (piezas.length - hechas);
-      onAvance(hechas / piezas.length);
-      onEstado(`Narrando… frase ${hechas} de ${piezas.length}` +
-        (hechas > 3 ? ` · faltan ~${formatoTiempo(restante)}` : ""));
-      await new Promise((r) => setTimeout(r)); // deja respirar a la interfaz
+  const entregar = () => {
+    while (resultados[aEntregar]) {
+      const pcms = resultados[aEntregar];
+      resultados[aEntregar] = null;
+      tareas[aEntregar].forEach((pieza, j) => {
+        if (pcms[j].length) { onPcm(pcms[j]); muestras += pcms[j].length; }
+        const sil = new Float32Array(Math.round((pausaTras(pieza, estilo) / 1000) * sr));
+        onPcm(sil); muestras += sil.length;
+      });
+      aEntregar++;
     }
-  }
+  };
 
-  const pcm = new Float32Array(muestras);
-  let off = 0;
-  for (const a of audio) { pcm.set(a, off); off += a.length; }
-  return { pcm, sr };
+  await new Promise((resolve, reject) => {
+    abortar = () => reject(new Error("cancelado"));
+    if (cancelado) return abortar();
+    if (!tareas.length) return resolve();
+    let pendientes = tareas.length;
+    const darTarea = (w) => {
+      if (siguiente >= tareas.length) return;
+      const id = siguiente++;
+      w.postMessage({ tipo: "tarea", id, textos: tareas[id].map((p) => p.texto), estilo, velocidad });
+    };
+    for (const w of pool) {
+      w.onerror = (e) => reject(new Error(e.message || "Error en el motor de voz"));
+      w.onmessage = ({ data }) => {
+        if (data.tipo === "error") return reject(new Error(data.mensaje));
+        if (data.tipo !== "hecha") return;
+        resultados[data.id] = data.pcms;
+        entregar();
+        onFrases?.(tareas[data.id].reduce((a, p) => a + p.texto.length, 0));
+        if (--pendientes === 0) resolve();
+        else darTarea(w);
+      };
+      darTarea(w);
+    }
+  });
+  return muestras / sr;
 }
 
 function formatoTiempo(s) {
   s = Math.round(s);
-  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
-// ---------- 4. Audio → archivo ----------
+// ---------- 5. Audio → MP3 (se codifica mientras llegan las frases) ----------
 
-function aInt16(pcm) {
-  let pico = 0;
-  for (let i = 0; i < pcm.length; i++) pico = Math.max(pico, Math.abs(pcm[i]));
-  const k = pico > 0 ? Math.min(1 / pico, 4) * 0.95 : 1; // normaliza volumen
-  const out = new Int16Array(pcm.length);
-  for (let i = 0; i < pcm.length; i++) out[i] = Math.max(-32768, Math.min(32767, pcm[i] * k * 32767));
-  return out;
-}
-
-function aWav(int16, sr) {
-  const buf = new ArrayBuffer(44 + int16.length * 2);
-  const v = new DataView(buf);
-  const txt = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-  txt(0, "RIFF"); v.setUint32(4, 36 + int16.length * 2, true); txt(8, "WAVE");
-  txt(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  txt(36, "data"); v.setUint32(40, int16.length * 2, true);
-  new Int16Array(buf, 44).set(int16);
-  return new Blob([buf], { type: "audio/wav" });
-}
-
-async function aMp3(int16, sr, onAvance) {
-  const enc = new lamejs.Mp3Encoder(1, sr, 64);
+function crearSalida(kbps, sr) {
   const partes = [];
-  const BLOQUE = 1152 * 200;
-  for (let i = 0; i < int16.length; i += BLOQUE) {
-    const sub = int16.subarray(i, i + BLOQUE);
-    for (let j = 0; j < sub.length; j += 1152) {
-      const r = enc.encodeBuffer(sub.subarray(j, j + 1152));
+  const enc = new lamejs.Mp3Encoder(1, sr, kbps);
+  let ganancia = null;
+  return {
+    add(f32) {
+      if (ganancia === null) { // sube el volumen según la primera frase con voz
+        let pico = 0;
+        for (let i = 0; i < f32.length; i++) pico = Math.max(pico, Math.abs(f32[i]));
+        if (pico > 0.05) ganancia = Math.min(1.8, Math.max(1, 0.7 / pico));
+      }
+      const k = (ganancia ?? 1) * 32767;
+      const i16 = new Int16Array(f32.length);
+      for (let i = 0; i < f32.length; i++) i16[i] = Math.max(-32768, Math.min(32767, f32[i] * k));
+      const r = enc.encodeBuffer(i16);
       if (r.length) partes.push(new Uint8Array(r));
-    }
-    onAvance(Math.min(1, (i + BLOQUE) / int16.length));
-    await new Promise((r) => setTimeout(r));
-  }
-  const fin = enc.flush();
-  if (fin.length) partes.push(new Uint8Array(fin));
-  return new Blob(partes, { type: "audio/mpeg" });
+    },
+    finish() {
+      const fin = enc.flush();
+      if (fin.length) partes.push(new Uint8Array(fin));
+      return new Blob(partes, { type: "audio/mpeg" });
+    },
+  };
 }
 
-// ---------- Interfaz ----------
+// ---------- Interfaz de conversión ----------
 
-const botones = [$("generar"), $("muestra")];
+let wakeLock = null;
+
+async function mantenerPantalla(si) {
+  try {
+    if (si) wakeLock = await navigator.wakeLock?.request("screen");
+    else { await wakeLock?.release(); wakeLock = null; }
+  } catch { /* no disponible */ }
+}
+// iOS suelta el bloqueo al cambiar de app: se vuelve a pedir al regresar.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !$("cancelar").hidden) mantenerPantalla(true);
+});
+
 function ocupado(si) {
-  botones.forEach((b) => (b.disabled = si));
+  $("generar").disabled = $("muestra").disabled = si;
   $("cancelar").hidden = !si;
   $("progreso").hidden = false;
+  mantenerPantalla(si);
 }
-const estado = (t, error = false) => { $("estado").textContent = t; $("estado").className = "nota" + (error ? " error" : ""); };
+function estado(t, error = false) { $("estado").textContent = t; $("estado").className = "nota" + (error ? " error" : ""); }
 const avance = (f) => ($("relleno").style.width = `${Math.round(f * 100)}%`);
+const ajustes = () => ({ voz: $("voz").value, estilo: $("estilo").value, velocidad: Number($("vel").value), kbps: Number($("calidad").value) });
 
-$("cancelar").addEventListener("click", () => (cancelado = true));
+$("cancelar").addEventListener("click", () => { cancelado = true; abortar?.(); cerrarTrabajadores(); });
 
 $("muestra").addEventListener("click", async () => {
-  const piezas = trocear(textarea.value).slice(0, 2);
-  if (!piezas.length) return;
+  const primero = dividir(textarea.value)[0];
+  if (!primero) return;
+  const frases = trocear(primero.texto).slice(0, 3).map((p) => p.texto).join(" ");
+  const cfg = ajustes();
   cancelado = false;
   ocupado(true);
+  avance(0);
   try {
-    const { pcm, sr } = await narrar(piezas.map((p) => p.texto).join(" "), { onEstado: estado, onAvance: () => {} });
+    const motor = await crearPool(cfg.voz);
+    const salida = crearSalida(cfg.kbps, motor.sr);
+    estado("Creando la muestra…");
+    await narrar(motor, frases, cfg, (p) => salida.add(p));
     const a = $("audioMuestra");
-    a.src = URL.createObjectURL(aWav(aInt16(pcm), sr));
-    await a.play();
-    estado("Reproduciendo muestra…");
+    a.src = URL.createObjectURL(salida.finish());
+    a.hidden = false;
+    avance(1);
+    estado("Muestra lista: pulsa ▶ para escucharla.");
+    a.play().catch(() => {}); // iOS puede exigir pulsar ▶
   } catch (e) {
     manejarError(e);
   } finally {
+    cerrarTrabajadores();
     ocupado(false);
   }
 });
 
 $("generar").addEventListener("click", async () => {
   cancelado = false;
+  const caps = dividir(textarea.value);
+  if (!caps.length) return;
+  const cfg = ajustes();
+  const libro = $("libro").value.trim() || "Mi libro";
+  const firma = [cfg.voz, cfg.estilo, cfg.velocidad, "mp3", cfg.kbps];
   ocupado(true);
   avance(0);
-  $("paso4").hidden = true;
   try {
-    const { pcm, sr } = await narrar(textarea.value, { onEstado: estado, onAvance: avance });
-    const int16 = aInt16(pcm);
-    let blob;
-    if ($("formato").value === "mp3") {
-      estado("Convirtiendo a MP3…");
-      blob = await aMp3(int16, sr, avance);
-    } else {
-      blob = aWav(int16, sr);
-    }
-    const url = URL.createObjectURL(blob);
-    const ext = $("formato").value;
-    $("reproductor").src = url;
-    $("descargar").href = url;
-    $("descargar").download = `${nombrePdf}.${ext}`;
-    $("descargar").textContent = `⬇ Descargar ${nombrePdf}.${ext} (${(blob.size / 1e6).toFixed(1)} MB · ${formatoTiempo(pcm.length / sr)})`;
+    const libroId = await biblioteca.huella([libro, ...firma]);
+    const modelo = { id: libroId, titulo: libro, pistas: caps.map((c) => ({ titulo: c.titulo, desde: c.desde, hasta: c.hasta })) };
+    const actualizar = player.listaDePistas($("salidaCapitulos"), modelo);
+    const listo = (i, a) => { Object.assign(modelo.pistas[i], a); actualizar(i); player.pistaLista(modelo, i); };
+    $("tituloListo").textContent = caps.length > 1 ? "Tus capítulos" : "Tu audio";
     $("paso4").hidden = false;
-    estado("¡Audio listo!");
+
+    // Lo que ya está en la biblioteca no se vuelve a procesar (también sirve para continuar un libro a medias).
+    const guardados = await biblioteca.listar().catch(() => []);
+    const porClave = new Map(guardados.map((a) => [a.clave, a]));
+    const claves = await Promise.all(caps.map((c) => biblioteca.huella([c.texto.trim(), ...firma])));
+    const meta = (i) => ({ clave: claves[i], libroId, libro, orden: i, titulo: caps[i].titulo, desde: caps[i].desde, hasta: caps[i].hasta });
+    const pendientes = [];
+    for (let i = 0; i < caps.length; i++) {
+      const previo = porClave.get(claves[i]);
+      if (!previo) { pendientes.push(i); continue; }
+      const actualizado = { ...previo, ...meta(i) };
+      await biblioteca.guardar(actualizado).catch(() => {});
+      listo(i, actualizado);
+    }
+
+    const total = caps.reduce((a, c) => a + c.texto.length, 0);
+    let hechos = total - pendientes.reduce((a, i) => a + caps[i].texto.length, 0);
+    let procesados = 0, sinGuardar = 0;
+
+    if (pendientes.length) {
+      const motor = await crearPool(cfg.voz);
+      $("paso4").scrollIntoView({ behavior: "smooth", block: "start" });
+      const inicio = performance.now();
+      let n = 0;
+      for (const i of pendientes) {
+        actualizar(i, "Narrando…");
+        const rotulo = `Narrando ${caps.length > 1 ? `capítulo ${i + 1} de ${caps.length}` : "tu audio"}`;
+        estado(n ? `${rotulo}…` : `${rotulo}… puedes escuchar apenas termine el primero.`);
+        const salida = crearSalida(cfg.kbps, motor.sr);
+        let delCapitulo = 0;
+        const duracion = await narrar(motor, caps[i].texto, cfg, (p) => salida.add(p), (letras) => {
+          delCapitulo += letras;
+          procesados += letras;
+          const resta = ((performance.now() - inicio) / 1000 / procesados) * (total - hechos - procesados);
+          avance(Math.min(1, (hechos + procesados) / total));
+          actualizar(i, `Narrando… ${Math.min(99, Math.round((delCapitulo / caps[i].texto.length) * 100))}%`);
+          estado(`${rotulo}…` + (resta > 1 ? ` · todo el libro en ~${formatoTiempo(resta)}` : ""));
+        });
+        const blob = salida.finish();
+        const audio = { ...meta(i), fecha: Date.now(), voz: cfg.voz, estilo: cfg.estilo, kbps: cfg.kbps,
+          formato: "mp3", duracion, tamano: blob.size, texto: caps[i].texto, blob };
+        try {
+          await biblioteca.guardar(audio);
+          // si se editó este capítulo, se elimina la versión anterior
+          for (const v of guardados) if (v.libroId === libroId && v.orden === i && !claves.includes(v.clave)) await biblioteca.borrar(v.clave);
+        } catch { sinGuardar++; }
+        listo(i, audio);
+        actualizarCuenta();
+        n++;
+      }
+      biblioteca.pedirPersistencia();
+    }
+
     avance(1);
-    $("paso4").scrollIntoView({ behavior: "smooth" });
+    estado(pendientes.length ? "¡Libro completo!" : "¡Ya lo tenías convertido!");
+    $("notaGuardado").textContent = sinGuardar
+      ? "No se pudo guardar en la biblioteca (¿navegación privada o sin espacio?). Descarga los audios ahora."
+      : "Guardado en tu biblioteca: no tendrás que procesarlo otra vez.";
+    actualizarCuenta();
   } catch (e) {
     manejarError(e);
   } finally {
+    cerrarTrabajadores();
     ocupado(false);
   }
 });
 
 function manejarError(e) {
-  if (e?.message === "cancelado") { estado("Cancelado."); return; }
+  if (e?.message === "cancelado") {
+    estado("Cancelado. Los capítulos terminados quedan en tu biblioteca; vuelve a pulsar “Crear audio” para continuar.");
+    return;
+  }
   console.error(e);
   estado("Algo salió mal: " + (e?.message || e), true);
 }
 
-// Gancho para pruebas automatizadas.
-window.__cuentacuentos = { trocear, lineasAParrafos };
+// ---------- Biblioteca ----------
+
+let libroAbierto = null; // id del libro que se está viendo
+
+function porLibro(audios) {
+  const libros = new Map();
+  for (const a of audios) {
+    const id = a.libroId ?? a.clave;
+    if (!libros.has(id)) libros.set(id, []);
+    libros.get(id).push(a);
+  }
+  return [...libros].map(([id, l]) => {
+    const pistas = l.sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0));
+    return { id, titulo: pistas[0].libro ?? pistas[0].titulo, voz: pistas[0].voz, pistas, fecha: Math.max(...pistas.map((p) => p.fecha)) };
+  }).sort((a, b) => b.fecha - a.fecha);
+}
+
+const partes = (n) => `${n} ${n === 1 ? "parte" : "partes"}`;
+
+async function actualizarCuenta() {
+  const n = porLibro(await biblioteca.listar().catch(() => [])).length;
+  $("cuenta").textContent = n;
+  $("cuenta").hidden = n === 0;
+}
+
+async function pintarBiblioteca() {
+  const libros = porLibro(await biblioteca.listar().catch(() => []));
+  const elegido = libros.find((l) => l.id === libroAbierto);
+  $("estante").hidden = !!elegido;
+  $("detalleLibro").hidden = !elegido;
+  if (elegido) pintarLibro(elegido);
+
+  $("vacia").hidden = libros.length > 0;
+  $("lista").replaceChildren(...libros.map((l) => {
+    const b = document.createElement("button");
+    b.className = "libro";
+    const p = document.createElement("span");
+    p.className = "portada";
+    player.portada(p, l.titulo);
+    const t = document.createElement("strong");
+    t.textContent = l.titulo;
+    const m = document.createElement("small");
+    m.textContent = `${partes(l.pistas.length)} · ${formatoTiempo(l.pistas.reduce((a, c) => a + c.duracion, 0))}`;
+    b.append(p, t, m);
+    b.addEventListener("click", () => { libroAbierto = l.id; pintarBiblioteca(); window.scrollTo({ top: 0 }); });
+    return b;
+  }));
+  actualizarCuenta();
+  const u = await biblioteca.uso();
+  if (u) $("usoBiblioteca").textContent = `Guardados en este dispositivo · ${(u.usado / 1e6).toFixed(0)} MB`;
+}
+
+function pintarLibro(l) {
+  player.portada($("libroPortada"), l.titulo);
+  $("libroNombre").textContent = l.titulo;
+  const dur = l.pistas.reduce((a, c) => a + c.duracion, 0);
+  const tam = l.pistas.reduce((a, c) => a + c.tamano, 0);
+  $("libroMeta").textContent = `${VOCES[l.voz]?.nombre ?? l.voz} · ${partes(l.pistas.length)} · ${formatoTiempo(dur)} · ${(tam / 1e6).toFixed(1)} MB`;
+  const i = player.ultimoDe(l);
+  $("libroPlay").textContent = i > 0 ? "▶ Continuar" : "▶ Reproducir";
+  $("libroPlay").onclick = () => player.tocar(l, i);
+  $("libroBorrar").onclick = async () => {
+    if (!confirm(`¿Eliminar “${l.titulo}” de tu biblioteca?`)) return;
+    player.detener(l.id);
+    for (const c of l.pistas) await biblioteca.borrar(c.clave);
+    libroAbierto = null;
+    pintarBiblioteca();
+  };
+  player.listaDePistas($("libroPistas"), l);
+}
+
+$("volver").addEventListener("click", () => { libroAbierto = null; pintarBiblioteca(); });
+$("irCrear").addEventListener("click", () => mostrar("convertir"));
+
+// Si ya hay libros, la app abre en la biblioteca.
+biblioteca.listar().then((a) => { actualizarCuenta(); if (a.length) mostrar("biblioteca"); }).catch(() => {});

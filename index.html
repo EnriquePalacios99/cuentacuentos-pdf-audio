@@ -2,10 +2,16 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cuentacuentos · PDF a audio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#120a1f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Morado Sounds">
+<title>Morado Sounds · tus PDF en audio</title>
 <meta name="description" content="Sube un PDF y descárgalo como audiolibro narrado, gratis y sin salir de tu navegador.">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📖</text></svg>">
+<link rel="icon" href="icono.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icono-180.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -14,82 +20,184 @@
 <body>
 <main>
   <header>
-    <div class="sello">📖</div>
-    <h1>Cuentacuentos</h1>
-    <p class="sub">Sube un PDF y descárgalo como audio, leído con voz de narrador.<br>
-      Todo ocurre en tu navegador: tu archivo nunca sale de tu equipo.</p>
+    <div class="marca"><img class="logo" src="icono.svg" alt=""><h1>Morado Sounds</h1></div>
   </header>
 
-  <section class="tarjeta" id="paso1">
-    <h2><span class="num">1</span> Elige tu PDF</h2>
-    <label id="zona" class="zona" tabindex="0">
-      <input type="file" id="archivo" accept="application/pdf,.pdf" hidden>
-      <strong>Arrastra tu PDF aquí</strong>
-      <span>o haz clic para buscarlo</span>
-    </label>
-    <p id="infoPdf" class="nota"></p>
-  </section>
+  <nav class="tabs" role="tablist" aria-label="Secciones">
+    <button role="tab" id="tabConvertir" aria-selected="true" aria-controls="vistaConvertir">
+      <span class="ico">＋</span><span>Crear</span>
+    </button>
+    <button role="tab" id="tabBiblioteca" aria-selected="false" aria-controls="vistaBiblioteca">
+      <span class="ico">🎧</span><span>Tu biblioteca <b id="cuenta" hidden>0</b></span>
+    </button>
+  </nav>
 
-  <section class="tarjeta" id="paso2" hidden>
-    <h2><span class="num">2</span> Revisa el texto</h2>
-    <p class="nota">Puedes corregir o recortar el texto antes de narrarlo.</p>
-    <textarea id="texto" rows="10" spellcheck="false"></textarea>
-    <p id="conteo" class="nota"></p>
-  </section>
+  <!-- ===== CONVERTIR ===== -->
+  <div id="vistaConvertir" role="tabpanel" aria-labelledby="tabConvertir">
+    <div class="intro">
+      <h2 class="grande">Convierte tu PDF en audiolibro</h2>
+      <p class="nota">Tu archivo no sale de tu dispositivo.</p>
+    </div>
+    <section class="tarjeta" id="paso1">
+      <h2><span class="num">1</span> Elige tu PDF</h2>
+      <label id="zona" class="zona" tabindex="0">
+        <input type="file" id="archivo" accept="application/pdf,.pdf" hidden>
+        <span class="zona-ico">📄</span>
+        <strong>Toca para elegir tu PDF</strong>
+        <span class="zona-sub">o arrástralo aquí</span>
+      </label>
+      <p id="infoPdf" class="nota" role="status"></p>
+    </section>
 
-  <section class="tarjeta" id="paso3" hidden>
-    <h2><span class="num">3</span> Elige la voz</h2>
-    <div class="campos">
-      <label>Voz
-        <select id="voz">
-          <option value="es_ES-davefx-medium">Narrador · España (masculina)</option>
-          <option value="es_MX-claude-high">Narradora · México (femenina)</option>
-          <option value="es_MX-ald-medium">Narrador · México (masculina)</option>
-          <option value="es_ES-sharvard-medium">Narrador · España 2 (masculina)</option>
-          <option value="en_US-ryan-high">English · Storyteller (male)</option>
-          <option value="en_GB-alba-medium">English · Storyteller (female, UK)</option>
-        </select>
+    <section class="tarjeta" id="paso2" hidden>
+      <h2><span class="num">2</span> Revisa el texto</h2>
+      <label class="campo-libro">Título del libro
+        <input type="text" id="libro" autocomplete="off">
       </label>
-      <label>Estilo
-        <select id="estilo">
-          <option value="cuento" selected>Cuentacuentos (pausado y expresivo)</option>
-          <option value="normal">Lectura normal</option>
-        </select>
-      </label>
-      <label>Velocidad <output id="velOut">1.00×</output>
-        <input type="range" id="vel" min="0.7" max="1.3" step="0.05" value="1">
-      </label>
-      <label>Formato
-        <select id="formato">
-          <option value="mp3">MP3 (más liviano)</option>
-          <option value="wav">WAV (sin compresión)</option>
-        </select>
-      </label>
-    </div>
-    <div class="acciones">
-      <button id="muestra" class="sec">▶ Escuchar muestra</button>
-      <button id="generar" class="pri">Crear audio</button>
-      <button id="cancelar" class="sec" hidden>Cancelar</button>
-    </div>
-    <div id="progreso" hidden>
-      <div class="barra"><div id="relleno"></div></div>
-      <p id="estado" class="nota"></p>
-    </div>
-    <audio id="audioMuestra" hidden></audio>
-  </section>
+      <p id="conteo" class="nota"></p>
+      <details class="indice-detalle" open>
+        <summary>Partes detectadas y sus páginas</summary>
+        <ol id="indice"></ol>
+      </details>
+      <details class="editar">
+        <summary>✏️ Revisar o corregir el texto</summary>
+        <p class="nota">Cada línea que empieza con <b>##</b> inicia una parte. Las marcas [pág. N] no se narran.</p>
+      <textarea id="texto" rows="8" spellcheck="false"></textarea>
+      </details>
+    </section>
 
-  <section class="tarjeta" id="paso4" hidden>
-    <h2><span class="num">4</span> ¡Listo!</h2>
-    <audio id="reproductor" controls></audio>
-    <a id="descargar" class="pri boton" download>⬇ Descargar audio</a>
-  </section>
+    <section class="tarjeta" id="paso3" hidden>
+      <h2><span class="num">3</span> Elige la voz</h2>
+      <p class="nota">Toca ▶ para oír cómo narra cada voz y luego elige.</p>
+      <div id="voces" class="voces" role="radiogroup" aria-label="Voz"></div>
+      <details class="ajustes">
+      <summary>⚙️ Estilo, velocidad y calidad</summary>
+      <div class="campos">
+          <select id="voz" hidden>
+            <option value="es_MX-claude-high" selected>Narradora · México (alta calidad)</option>
+            <option value="es_ES-sharvard-mujer">Narradora · España</option>
+            <option value="es_ES-davefx-medium">Narrador · España</option>
+            <option value="es_MX-ald-medium">Narrador · México</option>
+            <option value="en_US-hfc_female-medium">English · Narrator (female)</option>
+            <option value="en_GB-alba-medium">English · Narrator (female, UK)</option>
+          </select>
+        <label>Estilo
+          <select id="estilo">
+            <option value="cuento" selected>Cuentacuentos (pausado y expresivo)</option>
+            <option value="normal">Lectura normal</option>
+          </select>
+        </label>
+        <label>Velocidad <output id="velOut">1.00×</output>
+          <input type="range" id="vel" min="0.7" max="1.3" step="0.05" value="1">
+        </label>
+        <label>Calidad del MP3
+          <select id="calidad">
+            <option value="32" selected>Ligero · ~14 MB por hora</option>
+            <option value="64">Estándar · ~29 MB por hora</option>
+            <option value="24">Muy ligero · ~11 MB por hora</option>
+          </select>
+        </label>
+      </div>
+      </details>
+      <div class="acciones">
+        <button id="generar" class="pri">Crear audio</button>
+        <button id="muestra" class="sec">▶ Probar con mi texto</button>
+        <button id="cancelar" class="sec" hidden>Cancelar</button>
+      </div>
+      <audio id="audioMuestra" controls playsinline hidden></audio>
+      <div id="progreso" hidden>
+        <div class="barra"><div id="relleno"></div></div>
+        <p id="estado" class="nota" role="status"></p>
+      </div>
+    </section>
+
+    <section class="tarjeta" id="paso4" hidden>
+      <h2><span class="num">4</span> <span id="tituloListo">Tus capítulos</span></h2>
+      <div id="salidaCapitulos"></div>
+      <p class="nota" id="notaGuardado">Cada capítulo se guarda en tu biblioteca apenas termina.</p>
+    </section>
+  </div>
+
+  <!-- ===== BIBLIOTECA ===== -->
+  <div id="vistaBiblioteca" role="tabpanel" aria-labelledby="tabBiblioteca" hidden>
+    <div id="estante">
+      <h2 class="grande">Tu biblioteca</h2>
+      <p class="nota" id="usoBiblioteca">Guardados en este dispositivo.</p>
+      <div id="lista" class="estante"></div>
+      <div id="vacia" class="vacia" hidden>
+        <span>🎧</span>
+        <p>Aún no tienes audiolibros.</p>
+        <button id="irCrear" class="pri">Crear el primero</button>
+      </div>
+    </div>
+    <div id="detalleLibro" hidden>
+      <button id="volver" class="volver">‹ Biblioteca</button>
+      <div class="libro-cab">
+        <span id="libroPortada" class="portada"></span>
+        <h2 id="libroNombre"></h2>
+        <p id="libroMeta" class="nota"></p>
+        <div class="libro-acciones">
+          <button id="libroPlay" class="pri">▶ Reproducir</button>
+          <button id="libroBorrar" class="sec">Eliminar</button>
+        </div>
+      </div>
+      <div id="libroPistas"></div>
+    </div>
+  </div>
 
   <footer>
-    La primera vez se descarga la voz (unos 60 MB); después queda guardada en tu navegador.<br>
-    Los PDF escaneados (fotos de páginas) no tienen texto que leer.
+    La primera vez se descarga la voz (unos 60 MB); después queda guardada.<br>
+    Los PDF escaneados (fotos de páginas) no tienen texto que leer.<br>
+    En el celular, mantén la pantalla encendida mientras se convierte.
   </footer>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js"></script>
+
+<div id="mini" class="mini" hidden>
+  <div class="mini-barra"><div id="miniAvance"></div></div>
+  <button id="miniAbrir" class="mini-info" aria-label="Abrir reproductor">
+    <span id="miniPortada" class="portada"></span>
+    <span class="mini-textos"><strong id="miniTitulo"></strong><small id="miniLibro"></small></span>
+  </button>
+  <button id="miniRitmo" class="icono ritmo" aria-label="Cambiar velocidad">1×</button>
+  <button id="miniPlay" class="icono" aria-label="Reproducir">▶</button>
+  <button id="miniSig" class="icono" aria-label="Siguiente">⏭</button>
+</div>
+
+<div id="ahora" class="ahora" role="dialog" aria-label="Sonando ahora" hidden>
+  <div class="ahora-caja">
+    <button id="cerrarAhora" class="icono cerrar" aria-label="Cerrar">⌄</button>
+    <span id="ahoraPortada" class="portada"></span>
+    <div class="ahora-titulos">
+      <strong id="ahoraTitulo"></strong>
+      <span id="ahoraLibro"></span>
+      <small id="ahoraCual"></small>
+    </div>
+    <input type="range" id="barraTiempo" min="0" max="1000" value="0" aria-label="Posición">
+    <div class="tiempos"><span id="tActual">0:00</span><span id="tTotal">0:00</span></div>
+    <div class="controles">
+      <button id="ant" class="icono" aria-label="Anterior">⏮</button>
+      <button id="atras" class="icono salto" aria-label="Retroceder 15 segundos">−15</button>
+      <button id="ahoraPlay" class="grandote" aria-label="Reproducir o pausar">▶</button>
+      <button id="adelante" class="icono salto" aria-label="Adelantar 15 segundos">+15</button>
+      <button id="sig" class="icono" aria-label="Siguiente">⏭</button>
+    </div>
+    <p class="rotulo">Velocidad de reproducción</p>
+    <div id="velocidades" class="velocidades" role="radiogroup" aria-label="Velocidad de reproducción">
+      <button role="radio" data-v="0.75">0.75×</button>
+      <button role="radio" data-v="1">1×</button>
+      <button role="radio" data-v="1.25">1.25×</button>
+      <button role="radio" data-v="1.5">1.5×</button>
+      <button role="radio" data-v="2">2×</button>
+    </div>
+    <div class="extras">
+      <a id="ahoraBajar" class="sec boton" download>⬇ Descargar</a>
+    </div>
+    <details id="ahoraLeer">
+      <summary>Leer mientras escuchas</summary>
+      <div id="ahoraTexto" class="lectura"></div>
+    </details>
+  </div>
+</div>
 <script src="https://cdn.jsdelivr.net/npm/lamejs@1.2.1/lame.min.js"></script>
 <script type="module" src="app.js"></script>
 </body>
